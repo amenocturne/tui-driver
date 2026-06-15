@@ -6,16 +6,13 @@
 //!
 //! Exit code 0 on success/pass, 1 on failure, 2 on usage error.
 
-mod driver;
-mod runner;
-mod scenario;
 mod session;
-mod util;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
+use tui_driver::runner;
 
 fn main() -> ExitCode {
     match real_main() {

@@ -14,8 +14,8 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::driver::{CommandSpec, Key, PtyDriver, WaitCondition};
-use crate::util;
+use tui_driver::driver::{CommandSpec, Key, PtyDriver, WaitCondition};
+use tui_driver::util;
 
 // --- Protocol types ---
 
