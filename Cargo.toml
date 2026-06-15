@@ -3,8 +3,12 @@ name = "tui-driver"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-publish = false
-description = "Generic agent-operable TUI testing CLI"
+description = "Generic agent-operable TUI testing toolkit — drive terminal apps in a PTY, observe rendered screens, wait semantically, record artifacts"
+repository = "https://github.com/amenocturne/tui-driver"
+homepage = "https://github.com/amenocturne/tui-driver"
+keywords = ["tui", "testing", "pty", "terminal", "automation"]
+categories = ["development-tools::testing", "command-line-utilities"]
+readme = "README.md"
 
 [dependencies]
 portable-pty = "0.9"

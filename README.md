@@ -1,16 +1,44 @@
 # tui-driver
 
-Generic TUI testing CLI for agent-driven interaction. Spawns any command in a PTY, models its screen with vt100, and provides batch scripting and interactive session modes.
+Generic TUI testing toolkit. Spawns any terminal app in a PTY, models its screen with [vt100](https://crates.io/crates/vt100), provides semantic waits over the rendered grid, and records forensic artifact bundles.
+
+Two modes: **batch** (scenario JSON for CI/regression suites) and **session** (Unix-socket interactive control for AI agents and scripts).
 
 ## Install
 
 ```sh
-cargo install --path .
+cargo install tui-driver
 ```
 
-## Usage
+## As a library
 
-### run-script: batch scenario execution
+```toml
+[dev-dependencies]
+tui-driver = "0.1"
+```
+
+```rust
+use std::time::Duration;
+use tui_driver::{PtyDriver, CommandSpec, Key, WaitCondition};
+
+let mut driver = PtyDriver::spawn(&CommandSpec {
+    argv: vec!["./my-tui".into()],
+    cwd: ".".into(),
+    env: vec![],
+    cols: 80,
+    rows: 24,
+})?;
+
+driver.wait(&WaitCondition::Text("Ready".into()), Duration::from_secs(5))?;
+driver.send_key(Key::Enter)?;
+
+let screen = driver.snapshot()?;
+assert!(screen.plain_text.contains("expected output"));
+```
+
+## CLI: run-script (batch)
+
+Run a predefined scenario against a TUI app. Every run produces an artifact bundle.
 
 ```sh
 tui-driver run-script scenario.json \
@@ -19,62 +47,84 @@ tui-driver run-script scenario.json \
   --env DATA_DIR=/tmp/test-data
 ```
 
-Exit code 0 on pass, 1 on fail, 2 on usage error.
+Exit code: 0 pass, 1 fail, 2 usage error. On failure, prints the failing step and a dump of the current screen.
 
-### session: interactive agent control
+## CLI: session (interactive)
 
-Start a session (runs in foreground, agent backgrounds it):
-
-```sh
-tui-driver session start -- /usr/bin/vim test.txt &
-# First stdout line is the socket path, e.g. /tmp/tui-driver-12345.sock
-```
-
-Send commands:
+Start a persistent session, then observe and act incrementally.
 
 ```sh
-tui-driver session screen                    # plain text screen
-tui-driver session screen --json             # full ScreenSnapshot JSON
+# Start (runs in foreground; background it)
+tui-driver session start --cols 100 --rows 32 -- ./my-tui &
+
+# Observe
+tui-driver session screen              # plain text
+tui-driver session screen --json       # full ScreenSnapshot
+
+# Act
 tui-driver session key Enter
 tui-driver session type "hello world"
 tui-driver session paste "line1\nline2"
 tui-driver session resize 120 40
-tui-driver session wait --text "saved"
-tui-driver session wait --regex "Counter: \d+"
-tui-driver session wait --not-text "loading"
-tui-driver session wait --idle 300
+
+# Wait
+tui-driver session wait --text "Ready" --timeout 10000
+tui-driver session wait --not-text "[thinking" --timeout 30000
+tui-driver session wait --regex "Counter: \d+" --timeout 5000
+tui-driver session wait --idle 500 --timeout 5000
 tui-driver session wait --exit --timeout 10000
+
+# Artifacts + cleanup
 tui-driver session artifact --out ./artifacts
 tui-driver session stop
 ```
 
-Default socket: if only one `tui-driver-*.sock` exists in `$TMPDIR`, it's used automatically. Specify `--socket <path>` when running multiple sessions.
+The first stdout line from `session start` is the Unix socket path. If only one session is running, `--socket` can be omitted.
 
-## Scenario JSON format
+When the child process exits, the session stays alive — the screen, exit code, and raw log remain readable until explicit `stop`.
+
+## Scenario format
 
 ```json
 {
-  "name": "example",
+  "name": "counter",
   "command": {
-    "argv": ["/usr/bin/vim", "test.txt"],
+    "argv": ["./counter-tui"],
     "cwd": ".",
     "env": [{"name": "TERM", "value": "xterm-256color"}],
     "cols": 80,
     "rows": 24
   },
   "steps": [
-    {"kind": "wait_text", "text": "test.txt", "timeout_ms": 5000},
-    {"kind": "key", "key": "i"},
-    {"kind": "type", "text": "hello"},
-    {"kind": "key", "key": "Escape"},
-    {"kind": "capture"},
-    {"kind": "type", "text": ":wq"},
-    {"kind": "key", "key": "Enter"},
-    {"kind": "wait_exit", "timeout_ms": 3000}
+    {"kind": "wait_text", "text": "Counter: 0", "timeout_ms": 5000},
+    {"kind": "key", "key": "Up"},
+    {"kind": "wait_text", "text": "Counter: 1", "timeout_ms": 5000},
+    {"kind": "resize", "cols": 100, "rows": 30},
+    {"kind": "wait_idle", "idle_ms": 300, "timeout_ms": 5000},
+    {"kind": "key", "key": "q"},
+    {"kind": "wait_exit", "timeout_ms": 5000}
   ]
 }
 ```
 
-Step kinds: `wait_text`, `wait_regex`, `wait_not_text`, `wait_idle`, `wait_exit`, `key`, `type`, `paste`, `resize`, `capture`, `assert_file_contains`.
+**Step kinds:** `wait_text`, `wait_regex`, `wait_not_text`, `wait_idle`, `wait_exit`, `key`, `type`, `paste`, `resize`, `capture`, `assert_file_contains`.
 
-Key names: `Enter`, `Escape`, `Tab`, `Backspace`, `Up`, `Down`, `Left`, `Right`, `CtrlC`, `CtrlO`, or any single character.
+**Key names:** `Enter`, `Escape`, `Tab`, `Backspace`, `Up`, `Down`, `Left`, `Right`, `CtrlC`, `CtrlO`, or any single character.
+
+## Artifacts
+
+Every batch run writes a bundle:
+
+| File | Content |
+|------|---------|
+| `run.json` | run id, timestamps, pass/fail |
+| `actions.jsonl` | per-step timeline |
+| `pty.raw` | full raw PTY byte stream |
+| `screen-*.txt` | screen snapshots (before/after/final) |
+| `screen-final.json` | structured snapshot (lines, cursor, alt-screen) |
+| `verdict.json` | status, failures, ANSI leak suspects |
+| `replay.sh` | one-command exact replay |
+
+## License
+
+MIT
