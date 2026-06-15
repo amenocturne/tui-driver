@@ -1,0 +1,19 @@
+[package]
+name = "tui-driver"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Generic agent-operable TUI testing CLI"
+
+[dependencies]
+portable-pty = "0.9"
+vt100 = "0.16"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+regex = "1"
+
+[[bin]]
+name = "tui-driver"
+path = "src/main.rs"
