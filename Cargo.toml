@@ -10,6 +10,10 @@ keywords = ["tui", "testing", "pty", "terminal", "automation"]
 categories = ["development-tools::testing", "command-line-utilities"]
 readme = "README.md"
 
+[workspace]
+members = ["tests/fixtures"]
+resolver = "3"
+
 [dependencies]
 portable-pty = "0.9"
 vt100 = "0.16"

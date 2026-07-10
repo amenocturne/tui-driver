@@ -11,13 +11,13 @@ build mode="debug":
     @if [ "{{mode}}" = "release" ]; then cargo build --release; else cargo build; fi
 
 test *args:
-    cargo test {{args}}
+    cargo test --workspace {{args}}
 
 fmt:
     cargo fmt
 
 lint:
-    cargo clippy -- -D warnings
+    cargo clippy --workspace -- -D warnings
 
 clean:
     cargo clean

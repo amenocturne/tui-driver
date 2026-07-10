@@ -28,6 +28,9 @@ src/
   scenario.rs  -- Scenario JSON types (steps, command spec)
   session.rs   -- Session server (Unix socket) + CLI client commands
   util.rs      -- UTC timestamp helpers
+tests/
+  fixtures/    -- deterministic TUI binaries for integration tests
+  support/     -- shared fixture build and launch helpers
 ```
 
 ## Key patterns
