@@ -18,6 +18,7 @@ use support::fixtures::{Fixture, binary_path};
 const DRIVER: &str = env!("CARGO_BIN_EXE_tui-driver");
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(5);
 const START_TIMEOUT: Duration = Duration::from_secs(3);
+const WRAPPED_FIXTURE_READY_TIMEOUT_MS: &str = "10000";
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -271,9 +272,13 @@ fn json_stdout(output: &Output) -> Value {
 }
 
 fn wait_args(condition: &[&str]) -> Vec<OsString> {
+    wait_args_with_timeout(condition, "2000")
+}
+
+fn wait_args_with_timeout(condition: &[&str], timeout_ms: &str) -> Vec<OsString> {
     condition
         .iter()
-        .chain(["--timeout", "2000"].iter())
+        .chain(["--timeout", timeout_ms].iter())
         .map(OsString::from)
         .collect()
 }
@@ -499,7 +504,15 @@ fn reports_client_errors_and_stop_reaps_a_live_session() {
         Some(&artifacts),
         None,
     );
-    session.success("wait", wait_args(&["--text", "shutdown:ready"]));
+    // This probe adds a shell exec before fixture initialization. Under full-suite
+    // scheduler contention it can exceed the generic 2s command deadline.
+    session.success(
+        "wait",
+        wait_args_with_timeout(
+            &["--text", "shutdown:ready"],
+            WRAPPED_FIXTURE_READY_TIMEOUT_MS,
+        ),
+    );
     let child_pid: u32 = fs::read_to_string(&pid_file)
         .expect("wrapper should record its PID")
         .trim()

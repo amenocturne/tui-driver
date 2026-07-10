@@ -105,13 +105,13 @@ pub fn run(config: &RunConfig) -> Result<RunOutcome> {
     for (idx, step) in scenario.steps.iter().enumerate() {
         let t_ms = run_start.elapsed().as_millis() as u64;
         let step_start = Instant::now();
-        let result = exec_step(&mut driver, step, config, &dir, &mut captures);
+        let (params, result) = exec_step(&mut driver, step, config, &dir, &mut captures);
         let duration_ms = step_start.elapsed().as_millis() as u64;
         if step.kind_name().starts_with("wait") {
             wait_time_ms += duration_ms;
         }
         match result {
-            Ok(params) => records.push(StepRecord {
+            Ok(()) => records.push(StepRecord {
                 t_ms,
                 duration_ms,
                 kind: step.kind_name().into(),
@@ -125,7 +125,7 @@ pub fn run(config: &RunConfig) -> Result<RunOutcome> {
                     t_ms,
                     duration_ms,
                     kind: step.kind_name().into(),
-                    params: step_params(step),
+                    params,
                     status: "fail".into(),
                     error: Some(msg.clone()),
                 });
@@ -176,74 +176,95 @@ fn exec_step(
     config: &RunConfig,
     dir: &Path,
     captures: &mut u32,
-) -> Result<Value> {
+) -> (Value, Result<()>) {
     let mut params = step_params(step);
-    match step {
-        Step::WaitText { text, timeout_ms } => {
-            let waited = driver.wait(
-                &WaitCondition::Text(text.clone()),
-                Duration::from_millis(*timeout_ms),
-            )?;
-            add(&mut params, "wait_ms", waited.as_millis() as u64);
-        }
-        Step::WaitRegex { regex, timeout_ms } => {
-            let re = regex::Regex::new(regex)
-                .with_context(|| format!("invalid regex {regex:?} in scenario"))?;
-            let waited = driver.wait(
-                &WaitCondition::Regex(re),
-                Duration::from_millis(*timeout_ms),
-            )?;
-            add(&mut params, "wait_ms", waited.as_millis() as u64);
-        }
-        Step::WaitNotText { text, timeout_ms } => {
-            let waited = driver.wait(
-                &WaitCondition::NotText(text.clone()),
-                Duration::from_millis(*timeout_ms),
-            )?;
-            add(&mut params, "wait_ms", waited.as_millis() as u64);
-        }
-        Step::WaitIdle {
-            idle_ms,
-            timeout_ms,
-        } => {
-            let waited = driver.wait(
-                &WaitCondition::IdleMs(*idle_ms),
-                Duration::from_millis(*timeout_ms),
-            )?;
-            add(&mut params, "wait_ms", waited.as_millis() as u64);
-        }
-        Step::WaitExit { timeout_ms } => {
-            let waited = driver.wait(&WaitCondition::Exit, Duration::from_millis(*timeout_ms))?;
-            let code = driver.try_exit_code()?;
-            add(&mut params, "wait_ms", waited.as_millis() as u64);
-            if let Some(code) = code {
-                add(&mut params, "exit_code", code);
+    let result = (|| -> Result<()> {
+        match step {
+            Step::WaitText { text, timeout_ms } => {
+                let waited = driver.wait(
+                    &WaitCondition::Text(text.clone()),
+                    Duration::from_millis(*timeout_ms),
+                )?;
+                add(&mut params, "wait_ms", waited.as_millis() as u64);
             }
-        }
-        Step::Key { key } => driver.send_key(Key::parse(key)?)?,
-        Step::Type { text } => driver.send_text(text)?,
-        Step::Paste { text } => driver.send_paste(text)?,
-        Step::Resize { cols, rows } => driver.resize(*cols, *rows)?,
-        Step::Capture => {
-            *captures += 1;
-            let snap = driver.snapshot()?;
-            let path = dir.join(format!("capture-{:02}.txt", *captures));
-            fs::write(&path, &snap.plain_text)
-                .with_context(|| format!("write capture {path:?}"))?;
-            add(&mut params, "file", format!("capture-{:02}.txt", *captures));
-        }
-        Step::AssertFileContains { path, text } => {
-            let resolved = resolve_path(path, &config.repo_root);
-            let content = fs::read_to_string(&resolved)
-                .with_context(|| format!("assert_file_contains: cannot read {resolved:?}"))?;
-            if !content.contains(text.as_str()) {
-                bail!(
-                    "assert_file_contains: {resolved:?} does not contain {text:?}; content:\n{content}"
+            Step::WaitRegex { regex, timeout_ms } => {
+                let re = regex::Regex::new(regex)
+                    .with_context(|| format!("invalid regex {regex:?} in scenario"))?;
+                let waited = driver.wait(
+                    &WaitCondition::Regex(re),
+                    Duration::from_millis(*timeout_ms),
+                )?;
+                add(&mut params, "wait_ms", waited.as_millis() as u64);
+            }
+            Step::WaitNotText { text, timeout_ms } => {
+                let waited = driver.wait(
+                    &WaitCondition::NotText(text.clone()),
+                    Duration::from_millis(*timeout_ms),
+                )?;
+                add(&mut params, "wait_ms", waited.as_millis() as u64);
+            }
+            Step::WaitIdle {
+                idle_ms,
+                timeout_ms,
+            } => {
+                let waited = driver.wait(
+                    &WaitCondition::IdleMs(*idle_ms),
+                    Duration::from_millis(*timeout_ms),
+                )?;
+                add(&mut params, "wait_ms", waited.as_millis() as u64);
+            }
+            Step::WaitExit { timeout_ms } => {
+                let waited =
+                    driver.wait(&WaitCondition::Exit, Duration::from_millis(*timeout_ms))?;
+                let code = driver.try_exit_code()?;
+                add(&mut params, "wait_ms", waited.as_millis() as u64);
+                if let Some(code) = code {
+                    add(&mut params, "exit_code", code);
+                }
+            }
+            Step::AssertExitCode { expected } => {
+                let actual = driver.try_exit_code()?;
+                add(
+                    &mut params,
+                    "actual",
+                    actual.map_or(Value::Null, Value::from),
                 );
+                match actual {
+                    Some(actual) if actual == *expected => {}
+                    Some(actual) => bail!(
+                        "assert_exit_code: expected exit code {expected}, actual exit code {actual}"
+                    ),
+                    None => bail!(
+                        "assert_exit_code: expected exit code {expected}, but the child is still running"
+                    ),
+                }
+            }
+            Step::Key { key } => driver.send_key(Key::parse(key)?)?,
+            Step::Type { text } => driver.send_text(text)?,
+            Step::Paste { text } => driver.send_paste(text)?,
+            Step::Resize { cols, rows } => driver.resize(*cols, *rows)?,
+            Step::Capture => {
+                *captures += 1;
+                let snap = driver.snapshot()?;
+                let path = dir.join(format!("capture-{:02}.txt", *captures));
+                fs::write(&path, &snap.plain_text)
+                    .with_context(|| format!("write capture {path:?}"))?;
+                add(&mut params, "file", format!("capture-{:02}.txt", *captures));
+            }
+            Step::AssertFileContains { path, text } => {
+                let resolved = resolve_path(path, &config.repo_root);
+                let content = fs::read_to_string(&resolved)
+                    .with_context(|| format!("assert_file_contains: cannot read {resolved:?}"))?;
+                if !content.contains(text.as_str()) {
+                    bail!(
+                        "assert_file_contains: {resolved:?} does not contain {text:?}; content:\n{content}"
+                    );
+                }
             }
         }
-    }
-    Ok(params)
+        Ok(())
+    })();
+    (params, result)
 }
 
 fn step_params(step: &Step) -> Value {
@@ -257,6 +278,7 @@ fn step_params(step: &Step) -> Value {
             timeout_ms,
         } => json!({"idle_ms": idle_ms, "timeout_ms": timeout_ms}),
         Step::WaitExit { timeout_ms } => json!({"timeout_ms": timeout_ms}),
+        Step::AssertExitCode { expected } => json!({"expected": expected}),
         Step::Key { key } => json!({"key": key}),
         Step::Type { text } => json!({"text": text}),
         Step::Paste { text } => json!({"text_len": text.len()}),
@@ -381,6 +403,7 @@ fn finalize(
             "started_at": started_at,
             "finished_at": finished_at,
             "status": status,
+            "exit_code": exit_code,
         }),
     )?;
 

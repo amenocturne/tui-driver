@@ -102,12 +102,15 @@ When the child process exits, the session stays alive — the screen, exit code,
     {"kind": "resize", "cols": 100, "rows": 30},
     {"kind": "wait_idle", "idle_ms": 300, "timeout_ms": 5000},
     {"kind": "key", "key": "q"},
-    {"kind": "wait_exit", "timeout_ms": 5000}
+    {"kind": "wait_exit", "timeout_ms": 5000},
+    {"kind": "assert_exit_code", "expected": 0}
   ]
 }
 ```
 
-**Step kinds:** `wait_text`, `wait_regex`, `wait_not_text`, `wait_idle`, `wait_exit`, `key`, `type`, `paste`, `resize`, `capture`, `assert_file_contains`.
+`wait_exit` only synchronizes with process termination and accepts any exit code. Follow it with `assert_exit_code` when the scenario needs to distinguish a clean exit from a crash.
+
+**Step kinds:** `wait_text`, `wait_regex`, `wait_not_text`, `wait_idle`, `wait_exit`, `assert_exit_code`, `key`, `type`, `paste`, `resize`, `capture`, `assert_file_contains`.
 
 **Key names:** `Enter`, `Escape`, `Tab`, `Backspace`, `Up`, `Down`, `Left`, `Right`, `CtrlC`, `CtrlO`, or any single character.
 

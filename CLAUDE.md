@@ -37,6 +37,7 @@ tests/
 
 - **Kill-on-drop**: PtyDriver's Drop impl kills and reaps the child process. No orphans.
 - **Fail-fast waits**: when PTY output hits EOF and the condition can never be met, the wait fails immediately with a screen dump instead of burning the timeout.
+- **Exit synchronization vs. assertion**: batch `wait_exit` accepts any exit code; use a following `assert_exit_code` step to require a specific result.
 - **No unwrap outside tests**: all errors flow through anyhow.
 - **Session lifetime**: client-owned, not child-owned. When the child exits, the session server stays alive so the agent can inspect the final screen and artifacts. Only an explicit `stop` command ends the session.
 

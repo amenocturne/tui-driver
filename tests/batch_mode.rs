@@ -145,6 +145,7 @@ fn passing_scenarios_exercise_every_batch_step_and_write_artifacts() {
             {"kind": "wait_text", "text": "input:hello", "timeout_ms": 2000},
             {"kind": "capture"},
             {"kind": "wait_exit", "timeout_ms": 2000},
+            {"kind": "assert_exit_code", "expected": 0},
             {"kind": "assert_file_contains", "path": "expected.txt", "text": "durable marker"}
         ]),
     );
@@ -161,6 +162,12 @@ fn passing_scenarios_exercise_every_batch_step_and_write_artifacts() {
             .expect("capture should be readable")
             .contains("input:hello")
     );
+    let clean_exit = action_records(&prompt.artifact_dir)
+        .into_iter()
+        .find(|action| action["kind"] == "assert_exit_code")
+        .expect("clean exit assertion should be recorded");
+    assert_eq!(clean_exit["expected"], 0);
+    assert_eq!(clean_exit["actual"], 0);
 
     let resize = run_scenario(
         &temp,
@@ -241,6 +248,7 @@ fn passing_scenarios_exercise_every_batch_step_and_write_artifacts() {
         .collect();
     let expected: BTreeSet<String> = [
         "assert_file_contains",
+        "assert_exit_code",
         "capture",
         "key",
         "paste",
@@ -314,6 +322,121 @@ fn eof_fails_fast_without_treating_a_nonzero_child_exit_as_success() {
     assert!(failure.contains("can no longer be met: PTY output ended"));
     assert!(failure.contains("child exit code: 7"));
     assert_eq!(verdict["exit_code"], 7);
+}
+
+#[test]
+fn exit_code_assertion_accepts_expected_nonzero_and_wait_exit_remains_synchronization_only() {
+    let temp = TestDir::new("exit-code-pass");
+    let asserted = run_scenario(
+        &temp,
+        "expected-seven",
+        Fixture::NonzeroExit,
+        json!([
+            {"kind": "wait_exit", "timeout_ms": 2000},
+            {"kind": "assert_exit_code", "expected": 7}
+        ]),
+    );
+    assert_exit(&asserted.output, 0);
+    assert_artifact_contract(&asserted, "pass");
+    let actions = action_records(&asserted.artifact_dir);
+    assert_eq!(actions[1]["kind"], "wait_exit");
+    assert_eq!(actions[1]["exit_code"], 7);
+    assert_eq!(actions[2]["kind"], "assert_exit_code");
+    assert_eq!(actions[2]["expected"], 7);
+    assert_eq!(actions[2]["actual"], 7);
+
+    let wait_only = run_scenario(
+        &temp,
+        "wait-only-seven",
+        Fixture::NonzeroExit,
+        json!([
+            {"kind": "wait_exit", "timeout_ms": 2000}
+        ]),
+    );
+    assert_exit(&wait_only.output, 0);
+    assert_artifact_contract(&wait_only, "pass");
+    let actions = action_records(&wait_only.artifact_dir);
+    assert_eq!(actions[1]["kind"], "wait_exit");
+    assert_eq!(actions[1]["status"], "pass");
+    assert_eq!(actions[1]["exit_code"], 7);
+    assert_eq!(
+        read_json(wait_only.artifact_dir.join("verdict.json"))["exit_code"],
+        7
+    );
+}
+
+#[test]
+fn exit_code_assertion_reports_expected_and_actual_on_mismatch() {
+    let temp = TestDir::new("exit-code-mismatch");
+    let run = run_scenario(
+        &temp,
+        "unexpected-crash",
+        Fixture::NonzeroExit,
+        json!([
+            {"kind": "wait_exit", "timeout_ms": 2000},
+            {"kind": "assert_exit_code", "expected": 0}
+        ]),
+    );
+
+    assert_exit(&run.output, 1);
+    assert_artifact_contract(&run, "fail");
+    let action = action_records(&run.artifact_dir)
+        .pop()
+        .expect("exit assertion action should exist");
+    assert_eq!(action["kind"], "assert_exit_code");
+    assert_eq!(action["status"], "fail");
+    assert_eq!(action["expected"], 0);
+    assert_eq!(action["actual"], 7);
+    assert!(
+        action["error"]
+            .as_str()
+            .expect("assertion error string")
+            .contains("expected exit code 0, actual exit code 7")
+    );
+    assert_eq!(read_json(run.artifact_dir.join("run.json"))["exit_code"], 7);
+    assert_eq!(
+        read_json(run.artifact_dir.join("verdict.json"))["exit_code"],
+        7
+    );
+    let verdict = read_json(run.artifact_dir.join("verdict.json"));
+    let failure = verdict["failures"][0]
+        .as_str()
+        .expect("verdict failure should be a string");
+    assert!(failure.contains("expected exit code 0"));
+    assert!(failure.contains("actual exit code 7"));
+}
+
+#[test]
+fn exit_code_assertion_fails_clearly_while_child_is_running() {
+    let temp = TestDir::new("exit-code-running");
+    let run = run_scenario(
+        &temp,
+        "assert-before-exit",
+        Fixture::CleanShutdown,
+        json!([
+            {"kind": "wait_text", "text": "shutdown:ready", "timeout_ms": 2000},
+            {"kind": "assert_exit_code", "expected": 0}
+        ]),
+    );
+
+    assert_exit(&run.output, 1);
+    assert_artifact_contract(&run, "fail");
+    let action = action_records(&run.artifact_dir)
+        .pop()
+        .expect("exit assertion action should exist");
+    assert_eq!(action["expected"], 0);
+    assert!(action["actual"].is_null());
+    assert!(
+        action["error"]
+            .as_str()
+            .expect("assertion error string")
+            .contains("child is still running")
+    );
+    let run_metadata = read_json(run.artifact_dir.join("run.json"));
+    let verdict = read_json(run.artifact_dir.join("verdict.json"));
+    assert_eq!(action["expected"], 0);
+    assert!(!run_metadata["exit_code"].is_null());
+    assert_eq!(run_metadata["exit_code"], verdict["exit_code"]);
 }
 
 #[test]
@@ -417,6 +540,70 @@ fn malformed_scenario_and_bad_cli_usage_return_two() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("invalid scenario JSON"));
     assert!(!artifacts_root.exists());
 
+    for (label, step, expected_error) in [
+        (
+            "missing-expected",
+            json!({"kind": "assert_exit_code"}),
+            "missing field `expected`",
+        ),
+        (
+            "malformed-expected",
+            json!({"kind": "assert_exit_code", "expected": "zero"}),
+            "invalid type: string",
+        ),
+        (
+            "negative-expected",
+            json!({"kind": "assert_exit_code", "expected": -1}),
+            "invalid value: integer `-1`",
+        ),
+        (
+            "fractional-expected",
+            json!({"kind": "assert_exit_code", "expected": 1.5}),
+            "invalid type: floating point `1.5`",
+        ),
+        (
+            "oversized-expected",
+            json!({"kind": "assert_exit_code", "expected": 4294967296_u64}),
+            "invalid value: integer `4294967296`",
+        ),
+    ] {
+        let scenario_path = temp.path.join(format!("{label}.json"));
+        let artifacts_root = temp.path.join(format!("{label}-artifacts"));
+        let scenario = json!({
+            "name": label,
+            "command": {
+                "argv": [binary_path(Fixture::NonzeroExit)],
+                "cwd": ".",
+                "env": [],
+                "cols": 80,
+                "rows": 24
+            },
+            "steps": [step]
+        });
+        fs::write(
+            &scenario_path,
+            serde_json::to_vec_pretty(&scenario).expect("invalid scenario should serialize"),
+        )
+        .expect("invalid scenario should be written");
+        let output = driver_command()
+            .arg("run-script")
+            .arg(&scenario_path)
+            .arg("--repo-root")
+            .arg(&temp.path)
+            .arg("--artifacts-dir")
+            .arg(&artifacts_root)
+            .output()
+            .expect("tui-driver should launch");
+        assert_exit(&output, 2);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("invalid scenario JSON"));
+        assert!(
+            stderr.contains(expected_error),
+            "unexpected stderr: {stderr}"
+        );
+        assert!(!artifacts_root.exists());
+    }
+
     let output = driver_command()
         .output()
         .expect("tui-driver should launch without arguments");
@@ -453,6 +640,7 @@ fn assert_artifact_contract(run: &ScenarioRun, expected_status: &str) {
     assert_eq!(run_metadata["scenario"], run.scenario["name"]);
     assert_eq!(run_metadata["status"], expected_status);
     assert_eq!(verdict["status"], expected_status);
+    assert_eq!(run_metadata["exit_code"], verdict["exit_code"]);
     assert_eq!(command["argv"], run.scenario["command"]["argv"]);
     let command_cwd = Path::new(command["cwd"].as_str().expect("command cwd string"))
         .canonicalize()
