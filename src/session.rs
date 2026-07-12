@@ -100,6 +100,10 @@ Options:
       --socket <PATH>  Session socket [default: discover the only active session]
   -h, --help           Print help"#;
 
+const DEFAULT_WAIT_TIMEOUT_MS: u64 = 5_000;
+const NON_WAIT_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const WAIT_PROTOCOL_OVERHEAD: Duration = Duration::from_secs(2);
+
 // --- Protocol types ---
 
 #[derive(Debug, Deserialize)]
@@ -213,7 +217,7 @@ impl SessionServer {
         let Some(condition) = req.condition.as_deref() else {
             return json!({"ok": false, "error": "missing \"condition\" field"});
         };
-        let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(5000));
+        let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS));
 
         let cond = match condition {
             "text" => match req.text.as_deref() {
@@ -581,9 +585,7 @@ fn find_default_socket() -> Result<PathBuf> {
 fn send_request(socket_path: &Path, request: &Value) -> Result<Value> {
     let stream =
         UnixStream::connect(socket_path).with_context(|| format!("connect {socket_path:?}"))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(60)))
-        .context("set read timeout")?;
+    configure_client_stream(&stream, request)?;
 
     let mut buf = serde_json::to_string(request)?;
     buf.push('\n');
@@ -597,6 +599,24 @@ fn send_request(socket_path: &Path, request: &Value) -> Result<Value> {
     reader.read_line(&mut line).context("read response")?;
     let resp: Value = serde_json::from_str(line.trim()).context("parse response JSON")?;
     Ok(resp)
+}
+
+fn configure_client_stream(stream: &UnixStream, request: &Value) -> Result<()> {
+    stream
+        .set_read_timeout(Some(client_read_timeout(request)))
+        .context("set read timeout")
+}
+
+fn client_read_timeout(request: &Value) -> Duration {
+    if request.get("cmd").and_then(Value::as_str) != Some("wait") {
+        return NON_WAIT_CLIENT_READ_TIMEOUT;
+    }
+
+    let wait_timeout_ms = request
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS);
+    Duration::from_millis(wait_timeout_ms).saturating_add(WAIT_PROTOCOL_OVERHEAD)
 }
 
 fn print_result(resp: &Value) -> bool {
@@ -755,4 +775,64 @@ fn cmd_client_artifact(args: &[String]) -> Result<bool> {
     let socket = resolve_socket(socket)?;
     let resp = send_request(&socket, &request)?;
     Ok(print_result(&resp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_wait_commands_preserve_the_bounded_client_timeout() {
+        for command in [
+            "screen", "key", "type", "paste", "resize", "artifact", "stop",
+        ] {
+            assert_eq!(
+                client_read_timeout(&json!({"cmd": command, "timeout_ms": 120_000})),
+                NON_WAIT_CLIENT_READ_TIMEOUT
+            );
+        }
+    }
+
+    #[test]
+    fn request_timeout_is_applied_to_the_client_socket() {
+        let (client, _server) = UnixStream::pair().expect("UnixStream pair should be available");
+        let request = json!({"cmd": "wait", "timeout_ms": 120_000});
+
+        configure_client_stream(&client, &request).expect("client stream should be configured");
+
+        assert_eq!(
+            client
+                .read_timeout()
+                .expect("read timeout should be readable"),
+            Some(Duration::from_secs(122))
+        );
+    }
+
+    #[test]
+    fn wait_client_timeout_defaults_to_the_server_timeout_plus_overhead() {
+        assert_eq!(
+            client_read_timeout(&json!({"cmd": "wait"})),
+            Duration::from_millis(DEFAULT_WAIT_TIMEOUT_MS) + WAIT_PROTOCOL_OVERHEAD
+        );
+    }
+
+    #[test]
+    fn wait_client_timeout_propagates_requests_beyond_sixty_seconds() {
+        let requested = 120_000;
+
+        assert_eq!(
+            client_read_timeout(&json!({"cmd": "wait", "timeout_ms": requested})),
+            Duration::from_millis(requested) + WAIT_PROTOCOL_OVERHEAD
+        );
+    }
+
+    #[test]
+    fn wait_client_timeout_handles_the_largest_cli_timeout() {
+        let maximum_cli_timeout = Duration::from_millis(u64::MAX);
+
+        assert_eq!(
+            client_read_timeout(&json!({"cmd": "wait", "timeout_ms": u64::MAX})),
+            maximum_cli_timeout.saturating_add(WAIT_PROTOCOL_OVERHEAD)
+        );
+    }
 }
