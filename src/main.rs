@@ -14,6 +14,33 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use tui_driver::runner;
 
+const TOP_LEVEL_HELP: &str = r#"tui-driver — drive terminal applications through a PTY
+
+Usage:
+  tui-driver run-script <scenario.json> [options]
+  tui-driver session <command> [options]
+
+Commands:
+  run-script  Run a scenario and write an artifact bundle
+  session     Start or control an interactive session
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+
+Run `tui-driver <command> --help` for command-specific help."#;
+
+const RUN_SCRIPT_HELP: &str = r#"Run a scenario and write an artifact bundle
+
+Usage:
+  tui-driver run-script <scenario.json> [options]
+
+Options:
+      --artifacts-dir <DIR>  Artifact output root [default: artifacts]
+      --repo-root <PATH>     Root used to resolve scenario paths [default: current directory]
+      --env <NAME=VALUE>     Override a child environment variable; may be repeated
+  -h, --help                 Print help"#;
+
 fn main() -> ExitCode {
     match real_main() {
         Ok(pass) => {
@@ -37,6 +64,14 @@ fn real_main() -> Result<bool> {
     };
 
     match cmd.as_str() {
+        "-h" | "--help" => {
+            println!("{TOP_LEVEL_HELP}");
+            Ok(true)
+        }
+        "-V" | "--version" => {
+            println!("tui-driver {}", env!("CARGO_PKG_VERSION"));
+            Ok(true)
+        }
         "run-script" => cmd_run_script(rest),
         "session" => session::main(rest),
         other => bail!("unknown command {other:?}; expected `run-script` or `session`"),
@@ -44,6 +79,14 @@ fn real_main() -> Result<bool> {
 }
 
 fn cmd_run_script(args: &[String]) -> Result<bool> {
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+    {
+        println!("{RUN_SCRIPT_HELP}");
+        return Ok(true);
+    }
+
     let mut scenario_path: Option<PathBuf> = None;
     let mut artifacts_root = PathBuf::from("artifacts");
     let mut repo_root = std::env::current_dir().context("cannot determine current dir")?;

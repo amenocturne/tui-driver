@@ -4,6 +4,8 @@ Generic TUI testing toolkit. Spawns any terminal app in a PTY, models its screen
 
 Two modes: **batch** (scenario JSON for CI/regression suites) and **session** (Unix-socket interactive control for AI agents and scripts).
 
+Run `tui-driver --help` for the command overview, `tui-driver <command> --help` for command-specific usage, or `tui-driver --version` for the installed package version.
+
 ## Install
 
 ```sh

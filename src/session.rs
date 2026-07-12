@@ -17,6 +17,89 @@ use serde_json::{Value, json};
 use tui_driver::driver::{CommandSpec, Key, PtyDriver, WaitCondition};
 use tui_driver::util;
 
+const SESSION_HELP: &str = r#"Start or control an interactive TUI session
+
+Usage:
+  tui-driver session <command> [options]
+
+Commands:
+  start     Start a session and its child process
+  screen    Print the current rendered screen
+  key       Send a named key
+  type      Type text
+  paste     Send a bracketed paste
+  resize    Resize the terminal
+  wait      Wait for a semantic screen or process condition
+  artifact  Capture the current session artifacts
+  stop      Stop the session and child process
+
+Run `tui-driver session <command> --help` for command-specific help."#;
+
+const START_HELP: &str = r#"Usage: tui-driver session start [options] -- <command...>
+
+Options:
+      --cols <COLS>            Terminal columns [default: 80]
+      --rows <ROWS>            Terminal rows [default: 24]
+      --cwd <PATH>             Child working directory [default: current directory]
+      --env <NAME=VALUE>       Child environment variable; may be repeated
+      --socket <PATH>          Session socket path
+      --artifacts-dir <DIR>    Write artifacts on stop
+  -h, --help                   Print help"#;
+
+const SCREEN_HELP: &str = r#"Usage: tui-driver session screen [options]
+
+Options:
+      --socket <PATH>  Session socket [default: discover the only active session]
+      --json           Print the structured screen snapshot
+  -h, --help           Print help"#;
+const KEY_HELP: &str = r#"Usage: tui-driver session key [options] <key-name>
+
+Key names: Enter, Escape, Tab, Backspace, Up, Down, Left, Right, CtrlC, CtrlO,
+or any single character.
+
+Options:
+      --socket <PATH>  Session socket [default: discover the only active session]
+  -h, --help           Print help"#;
+const TYPE_HELP: &str = r#"Usage: tui-driver session type [options] <text>
+
+Options:
+      --socket <PATH>  Session socket [default: discover the only active session]
+  -h, --help           Print help"#;
+const PASTE_HELP: &str = r#"Usage: tui-driver session paste [options] <text>
+
+Options:
+      --socket <PATH>  Session socket [default: discover the only active session]
+  -h, --help           Print help"#;
+const RESIZE_HELP: &str = r#"Usage: tui-driver session resize [options] <cols> <rows>
+
+Options:
+      --socket <PATH>  Session socket [default: discover the only active session]
+  -h, --help           Print help"#;
+const WAIT_HELP: &str = r#"Usage: tui-driver session wait [--socket <PATH>] <condition> [--timeout <MS>]
+
+Conditions (choose one):
+  --text <TEXT>       Wait until the screen contains text
+  --regex <REGEX>     Wait until the screen matches a regex
+  --not-text <TEXT>   Wait until the screen no longer contains text
+  --idle <MS>         Wait until screen output is idle for this duration
+  --exit              Wait until the child exits
+
+Options:
+      --socket <PATH>  Session socket [default: discover the only active session]
+      --timeout <MS>   Maximum wait duration [default: 5000]
+  -h, --help           Print help"#;
+const ARTIFACT_HELP: &str = r#"Usage: tui-driver session artifact [options]
+
+Options:
+      --socket <PATH>  Session socket [default: discover the only active session]
+      --out <DIR>      Artifact output root [default: value supplied at session start]
+  -h, --help           Print help"#;
+const STOP_HELP: &str = r#"Usage: tui-driver session stop [options]
+
+Options:
+      --socket <PATH>  Session socket [default: discover the only active session]
+  -h, --help           Print help"#;
+
 // --- Protocol types ---
 
 #[derive(Debug, Deserialize)]
@@ -298,6 +381,39 @@ pub fn main(args: &[String]) -> Result<bool> {
         );
     };
 
+    if matches!(subcmd.as_str(), "-h" | "--help") {
+        println!("{SESSION_HELP}");
+        return Ok(true);
+    }
+
+    let option_region = if subcmd == "start" {
+        &rest[..rest
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(rest.len())]
+    } else {
+        rest
+    };
+    if option_region
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+    {
+        let help = match subcmd.as_str() {
+            "start" => START_HELP,
+            "screen" => SCREEN_HELP,
+            "key" => KEY_HELP,
+            "type" => TYPE_HELP,
+            "paste" => PASTE_HELP,
+            "resize" => RESIZE_HELP,
+            "wait" => WAIT_HELP,
+            "artifact" => ARTIFACT_HELP,
+            "stop" => STOP_HELP,
+            other => bail!("unknown session subcommand: {other:?}"),
+        };
+        println!("{help}");
+        return Ok(true);
+    }
+
     match subcmd.as_str() {
         "start" => cmd_start(rest),
         "screen" => cmd_client_screen(rest),
@@ -417,7 +533,7 @@ fn cmd_start(args: &[String]) -> Result<bool> {
 
 // --- Client helpers ---
 
-fn resolve_socket(args: &[String]) -> Result<(PathBuf, Vec<String>)> {
+fn parse_socket_args(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>)> {
     let mut socket: Option<PathBuf> = None;
     let mut remaining = Vec::new();
     let mut it = args.iter();
@@ -430,11 +546,11 @@ fn resolve_socket(args: &[String]) -> Result<(PathBuf, Vec<String>)> {
             remaining.push(arg.clone());
         }
     }
-    let path = match socket {
-        Some(p) => p,
-        None => find_default_socket()?,
-    };
-    Ok((path, remaining))
+    Ok((socket, remaining))
+}
+
+fn resolve_socket(socket: Option<PathBuf>) -> Result<PathBuf> {
+    socket.map_or_else(find_default_socket, Ok)
 }
 
 fn find_default_socket() -> Result<PathBuf> {
@@ -500,52 +616,64 @@ fn print_result(resp: &Value) -> bool {
 }
 
 fn cmd_client(args: &[String], cmd: &str) -> Result<bool> {
-    let (socket, _remaining) = resolve_socket(args)?;
+    let (socket, remaining) = parse_socket_args(args)?;
+    if !remaining.is_empty() {
+        bail!("unexpected {cmd} argument: {:?}", remaining[0]);
+    }
+    let socket = resolve_socket(socket)?;
     let resp = send_request(&socket, &json!({"cmd": cmd}))?;
     Ok(print_result(&resp))
 }
 
 fn cmd_client_screen(args: &[String]) -> Result<bool> {
-    let (socket, remaining) = resolve_socket(args)?;
-    let as_json = remaining.iter().any(|a| a == "--json");
+    let (socket, remaining) = parse_socket_args(args)?;
+    if let Some(arg) = remaining.iter().find(|arg| arg.as_str() != "--json") {
+        bail!("unexpected screen argument: {arg:?}");
+    }
+    let as_json = remaining.iter().any(|arg| arg == "--json");
+    let socket = resolve_socket(socket)?;
     let resp = send_request(&socket, &json!({"cmd": "screen", "json": as_json}))?;
     Ok(print_result(&resp))
 }
 
 fn cmd_client_key(args: &[String]) -> Result<bool> {
-    let (socket, remaining) = resolve_socket(args)?;
-    let key = remaining
-        .first()
-        .context("usage: tui-driver session key [--socket PATH] <key-name>")?;
+    let (socket, remaining) = parse_socket_args(args)?;
+    let [key] = remaining.as_slice() else {
+        bail!("usage: tui-driver session key [--socket PATH] <key-name>");
+    };
+    let socket = resolve_socket(socket)?;
     let resp = send_request(&socket, &json!({"cmd": "key", "key": key}))?;
     Ok(print_result(&resp))
 }
 
 fn cmd_client_type(args: &[String]) -> Result<bool> {
-    let (socket, remaining) = resolve_socket(args)?;
-    let text = remaining
-        .first()
-        .context("usage: tui-driver session type [--socket PATH] <text>")?;
+    let (socket, remaining) = parse_socket_args(args)?;
+    let [text] = remaining.as_slice() else {
+        bail!("usage: tui-driver session type [--socket PATH] <text>");
+    };
+    let socket = resolve_socket(socket)?;
     let resp = send_request(&socket, &json!({"cmd": "type", "text": text}))?;
     Ok(print_result(&resp))
 }
 
 fn cmd_client_paste(args: &[String]) -> Result<bool> {
-    let (socket, remaining) = resolve_socket(args)?;
-    let text = remaining
-        .first()
-        .context("usage: tui-driver session paste [--socket PATH] <text>")?;
+    let (socket, remaining) = parse_socket_args(args)?;
+    let [text] = remaining.as_slice() else {
+        bail!("usage: tui-driver session paste [--socket PATH] <text>");
+    };
+    let socket = resolve_socket(socket)?;
     let resp = send_request(&socket, &json!({"cmd": "paste", "text": text}))?;
     Ok(print_result(&resp))
 }
 
 fn cmd_client_resize(args: &[String]) -> Result<bool> {
-    let (socket, remaining) = resolve_socket(args)?;
-    if remaining.len() < 2 {
+    let (socket, remaining) = parse_socket_args(args)?;
+    if remaining.len() != 2 {
         bail!("usage: tui-driver session resize [--socket PATH] <cols> <rows>");
     }
     let cols: u16 = remaining[0].parse().context("cols must be a number")?;
     let rows: u16 = remaining[1].parse().context("rows must be a number")?;
+    let socket = resolve_socket(socket)?;
     let resp = send_request(
         &socket,
         &json!({"cmd": "resize", "cols": cols, "rows": rows}),
@@ -554,7 +682,7 @@ fn cmd_client_resize(args: &[String]) -> Result<bool> {
 }
 
 fn cmd_client_wait(args: &[String]) -> Result<bool> {
-    let (socket, remaining) = resolve_socket(args)?;
+    let (socket, remaining) = parse_socket_args(args)?;
     let mut request = json!({"cmd": "wait"});
     let obj = request.as_object_mut().expect("json object");
 
@@ -600,12 +728,13 @@ fn cmd_client_wait(args: &[String]) -> Result<bool> {
         );
     }
 
+    let socket = resolve_socket(socket)?;
     let resp = send_request(&socket, &request)?;
     Ok(print_result(&resp))
 }
 
 fn cmd_client_artifact(args: &[String]) -> Result<bool> {
-    let (socket, remaining) = resolve_socket(args)?;
+    let (socket, remaining) = parse_socket_args(args)?;
     let mut out_dir: Option<String> = None;
     let mut it = remaining.iter();
     while let Some(arg) = it.next() {
@@ -623,6 +752,7 @@ fn cmd_client_artifact(args: &[String]) -> Result<bool> {
             .expect("json object")
             .insert("out_dir".into(), dir.into());
     }
+    let socket = resolve_socket(socket)?;
     let resp = send_request(&socket, &request)?;
     Ok(print_result(&resp))
 }
