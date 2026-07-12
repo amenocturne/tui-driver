@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -564,7 +565,10 @@ fn find_default_socket() -> Result<PathBuf> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if name_str.starts_with("tui-driver-") && name_str.ends_with(".sock") {
+            if name_str.starts_with("tui-driver-")
+                && name_str.ends_with(".sock")
+                && socket_is_live_or_uncertain(&entry.path())
+            {
                 found.push(entry.path());
             }
         }
@@ -579,6 +583,29 @@ fn find_default_socket() -> Result<PathBuf> {
                 list.join("\n  ")
             );
         }
+    }
+}
+
+/// Probe a discovery candidate before treating it as an active session.
+///
+/// A refused connection is the normal residue of a server that exited without
+/// unlinking its socket. It is ignored but left untouched: unlinking after a
+/// probe would introduce a race with another process replacing the path.
+/// Unknown failures remain in the candidate set so discovery never silently
+/// bypasses a possibly live session that merely could not be reached.
+fn socket_is_live_or_uncertain(path: &Path) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.file_type().is_socket() {
+        return false;
+    }
+
+    match UnixStream::connect(path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
     }
 }
 

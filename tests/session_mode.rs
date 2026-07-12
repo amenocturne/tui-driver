@@ -4,7 +4,8 @@ mod support;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::os::unix::fs::symlink;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -304,6 +305,12 @@ where
         .expect("socketless session client should run")
 }
 
+fn leave_stale_socket(path: &Path) {
+    let listener = UnixListener::bind(path).expect("stale socket should bind");
+    drop(listener);
+    assert!(path.exists(), "dropping a listener should leave its socket");
+}
+
 fn process_exists(pid: u32) -> bool {
     Command::new("/bin/kill")
         .args(["-0", &pid.to_string()])
@@ -466,6 +473,67 @@ fn isolates_concurrent_sessions_and_requires_an_explicit_socket_for_discovery() 
     );
     first.stop();
     second.stop();
+}
+
+#[test]
+fn socketless_discovery_ignores_and_preserves_a_stale_socket() {
+    let temp = TestDir::new("stale-discovery");
+    let stale = socket_path(&temp, "stale");
+    leave_stale_socket(&stale);
+
+    let discovery = socketless_command(&temp, "screen", std::iter::empty::<&str>());
+
+    assert_eq!(discovery.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&discovery.stderr).contains("no tui-driver session sockets found")
+    );
+    assert!(
+        stale.exists(),
+        "discovery should leave stale sockets untouched"
+    );
+}
+
+#[test]
+fn socketless_discovery_uses_one_live_session_beside_a_stale_socket() {
+    let temp = TestDir::new("mixed-discovery");
+    let stale = socket_path(&temp, "stale");
+    leave_stale_socket(&stale);
+    let mut live = Session::start(Fixture::PromptInput, socket_path(&temp, "live"), None, None);
+    live.success("wait", wait_args(&["--text", "prompt> "]));
+
+    let discovery = socketless_command(&temp, "screen", std::iter::empty::<&str>());
+
+    assert_success(&discovery, "socketless screen with stale and live sessions");
+    assert!(stdout(&discovery).contains("prompt> "));
+    assert!(
+        stale.exists(),
+        "discovery should leave stale sockets untouched"
+    );
+    live.stop();
+}
+
+#[test]
+fn socketless_discovery_preserves_matching_regular_files_and_symlinks() {
+    let temp = TestDir::new("non-socket-discovery");
+    let regular = socket_path(&temp, "regular");
+    let link = socket_path(&temp, "symlink");
+    fs::write(&regular, "not a socket").expect("matching regular file should be created");
+    symlink(&regular, &link).expect("matching symlink should be created");
+
+    let discovery = socketless_command(&temp, "screen", std::iter::empty::<&str>());
+
+    assert_eq!(discovery.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&discovery.stderr).contains("no tui-driver session sockets found")
+    );
+    assert_eq!(
+        fs::read_to_string(&regular).expect("regular file should remain readable"),
+        "not a socket"
+    );
+    assert_eq!(
+        fs::read_link(&link).expect("symlink should remain intact"),
+        regular
+    );
 }
 
 #[test]
