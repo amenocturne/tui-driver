@@ -9,10 +9,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use tui_driver::driver::{CommandSpec, Key, PtyDriver, WaitCondition};
@@ -132,27 +132,90 @@ struct Request {
     out_dir: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+struct ActionRecord {
+    sequence: usize,
+    t_ms: u64,
+    duration_ms: u64,
+    kind: String,
+    status: String,
+    request: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+struct ArtifactState {
+    status: &'static str,
+    exit_code: Option<u32>,
+    termination: Option<&'static str>,
+    finished_at: Option<String>,
+}
+
+#[derive(Clone)]
+struct TerminalState {
+    exit_code: Option<u32>,
+    termination: &'static str,
+    finished_at: String,
+}
+
 // --- Server ---
 
 struct SessionServer {
     driver: PtyDriver,
+    spec: CommandSpec,
     artifacts_dir: Option<PathBuf>,
     socket_path: PathBuf,
+    session_id: String,
+    started_at: String,
+    run_start: Instant,
+    actions: Vec<ActionRecord>,
+    terminal: Option<TerminalState>,
 }
 
 impl SessionServer {
     fn handle_request(&mut self, req: &Request) -> Value {
-        match req.cmd.as_str() {
+        if req.cmd == "artifact" {
+            return self.cmd_artifact(req.out_dir.as_deref());
+        }
+        if req.cmd == "stop" {
+            return self.cmd_stop();
+        }
+
+        let t_ms = self.run_start.elapsed().as_millis() as u64;
+        let started = Instant::now();
+        let response = match req.cmd.as_str() {
             "screen" => self.cmd_screen(req.json),
             "key" => self.cmd_key(req.key.as_deref()),
             "type" => self.cmd_type(req.text.as_deref()),
             "paste" => self.cmd_paste(req.text.as_deref()),
             "resize" => self.cmd_resize(req.cols, req.rows),
             "wait" => self.cmd_wait(req),
-            "artifact" => self.cmd_artifact(req.out_dir.as_deref()),
-            "stop" => self.cmd_stop(),
             other => json!({"ok": false, "error": format!("unknown command: {other:?}")}),
+        };
+        if matches!(
+            req.cmd.as_str(),
+            "screen" | "key" | "type" | "paste" | "resize" | "wait"
+        ) {
+            self.record_action(req, &response, t_ms, started.elapsed());
         }
+        response
+    }
+
+    fn record_action(&mut self, req: &Request, response: &Value, t_ms: u64, duration: Duration) {
+        let ok = response.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        self.actions.push(ActionRecord {
+            sequence: self.actions.len(),
+            t_ms,
+            duration_ms: duration.as_millis() as u64,
+            kind: req.cmd.clone(),
+            status: if ok { "pass" } else { "fail" }.into(),
+            request: action_request(req),
+            error: response
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        });
     }
 
     fn cmd_screen(&self, as_json: bool) -> Value {
@@ -251,12 +314,20 @@ impl SessionServer {
         match self.driver.wait(&cond, timeout) {
             Ok(elapsed) => {
                 let mut resp = json!({"ok": true, "elapsed_ms": elapsed.as_millis() as u64});
-                if matches!(cond, WaitCondition::Exit)
-                    && let Ok(Some(code)) = self.driver.try_exit_code()
-                {
-                    resp.as_object_mut()
-                        .expect("json object")
-                        .insert("exit_code".into(), code.into());
+                if matches!(cond, WaitCondition::Exit) {
+                    match self.observe_natural_terminal() {
+                        Ok(Some(terminal)) => {
+                            let object = resp.as_object_mut().expect("json object");
+                            if let Some(exit_code) = terminal.exit_code {
+                                object.insert("exit_code".into(), exit_code.into());
+                            }
+                            object.insert("finished_at".into(), terminal.finished_at.into());
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            return json!({"ok": false, "error": format!("poll child after exit wait: {error:#}")});
+                        }
+                    }
                 }
                 resp
             }
@@ -264,7 +335,7 @@ impl SessionServer {
         }
     }
 
-    fn cmd_artifact(&self, out_dir: Option<&str>) -> Value {
+    fn cmd_artifact(&mut self, out_dir: Option<&str>) -> Value {
         let dir = match out_dir
             .map(PathBuf::from)
             .or_else(|| self.artifacts_dir.clone())
@@ -275,46 +346,241 @@ impl SessionServer {
             }
         };
 
-        match self.write_artifacts(&dir) {
-            Ok(path) => json!({"ok": true, "path": path.display().to_string()}),
+        let state = match self.artifact_state() {
+            Ok(state) => state,
+            Err(e) => return json!({"ok": false, "error": format!("poll child: {e:#}")}),
+        };
+
+        match self.write_artifacts(&dir, &state) {
+            Ok(path) => {
+                json!({"ok": true, "path": path.display().to_string(), "artifact_complete": true})
+            }
             Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
         }
     }
 
-    fn write_artifacts(&self, base_dir: &Path) -> Result<PathBuf> {
-        let stamp = util::utc_stamp();
-        let dir = base_dir.join(format!("{stamp}-session"));
+    fn artifact_path(&self, base_dir: &Path) -> PathBuf {
+        base_dir.join(format!("{}-session", self.session_id))
+    }
+
+    fn artifact_state(&mut self) -> Result<ArtifactState> {
+        self.observe_natural_terminal()?;
+
+        Ok(match &self.terminal {
+            Some(terminal) => ArtifactState {
+                status: "exited",
+                exit_code: terminal.exit_code,
+                termination: Some(terminal.termination),
+                finished_at: Some(terminal.finished_at.clone()),
+            },
+            None => ArtifactState {
+                status: "running",
+                exit_code: None,
+                termination: None,
+                finished_at: None,
+            },
+        })
+    }
+
+    fn observe_natural_terminal(&mut self) -> Result<Option<TerminalState>> {
+        if self.terminal.is_none()
+            && let Some(exit_code) = self.driver.try_exit_code()?
+        {
+            self.terminal = Some(TerminalState {
+                exit_code: Some(exit_code),
+                termination: "natural",
+                finished_at: util::utc_iso(),
+            });
+        }
+        Ok(self.terminal.clone())
+    }
+
+    fn write_artifacts(&self, base_dir: &Path, state: &ArtifactState) -> Result<PathBuf> {
+        let dir = self.artifact_path(base_dir);
         fs::create_dir_all(&dir).with_context(|| format!("cannot create artifact dir {dir:?}"))?;
 
-        let snap = self.driver.snapshot()?;
-        fs::write(dir.join("screen-final.txt"), &snap.plain_text)
-            .context("write screen-final.txt")?;
-
-        let snap_json = serde_json::to_string_pretty(&snap)?;
-        fs::write(dir.join("screen-final.json"), format!("{snap_json}\n"))
-            .context("write screen-final.json")?;
-
-        fs::write(dir.join("pty.raw"), self.driver.raw_log()?).context("write pty.raw")?;
+        // Invalidate any prior complete capture before refreshing stable files.
+        // A crash or mid-write error must never leave stale evidence marked complete.
+        write_json(
+            &dir.join("run.json"),
+            &self.run_metadata(state, false, Some("capture in progress".into())),
+        )?;
+        let result = self.write_artifact_files(&dir, state);
+        if let Err(error) = &result {
+            let _ = write_json(
+                &dir.join("run.json"),
+                &self.run_metadata(state, false, Some(format!("{error:#}"))),
+            );
+        }
+        result?;
 
         Ok(dir)
     }
 
+    fn write_artifact_files(&self, dir: &Path, state: &ArtifactState) -> Result<()> {
+        write_json(
+            &dir.join("command.json"),
+            &serde_json::to_value(&self.spec)?,
+        )?;
+
+        let mut action_lines = String::new();
+        for action in &self.actions {
+            action_lines.push_str(&serde_json::to_string(action)?);
+            action_lines.push('\n');
+        }
+        fs::write(dir.join("actions.jsonl"), action_lines).context("write actions.jsonl")?;
+
+        let snap = self.driver.snapshot()?;
+        fs::write(dir.join("screen-final.txt"), &snap.plain_text)
+            .context("write screen-final.txt")?;
+        write_json(
+            &dir.join("screen-final.json"),
+            &serde_json::to_value(&snap)?,
+        )?;
+        fs::write(dir.join("pty.raw"), self.driver.raw_log()?).context("write pty.raw")?;
+
+        let duration_ms = self.run_start.elapsed().as_millis() as u64;
+        let action_timings: Vec<Value> = self
+            .actions
+            .iter()
+            .map(|action| {
+                json!({
+                    "sequence": action.sequence,
+                    "kind": action.kind,
+                    "t_ms": action.t_ms,
+                    "duration_ms": action.duration_ms,
+                    "status": action.status,
+                })
+            })
+            .collect();
+        write_json(
+            &dir.join("timing.json"),
+            &json!({
+                "duration_ms": duration_ms,
+                "actions_count": self.actions.len(),
+                "actions": action_timings,
+            }),
+        )?;
+
+        let reproduction_actions: Vec<Value> = self
+            .actions
+            .iter()
+            .filter(|action| action.kind != "screen")
+            .map(|action| action.request.clone())
+            .collect();
+        write_json(
+            &dir.join("reproduction.json"),
+            &json!({
+                "safe_to_auto_execute": false,
+                "description": "Non-executable record of the exact command and mutating/wait requests. Review all argv, environment, and input data before manual reproduction.",
+                "command": self.spec,
+                "requests": reproduction_actions,
+            }),
+        )?;
+
+        let notes = format!(
+            "# Session notes: {}\n\n- status: {}\n- exit_code: {:?}\n- termination: {:?}\n- actions: {}\n\nArtifacts can contain sensitive command arguments, environment values, typed or pasted input, rendered screen text, and raw PTY bytes. Review before sharing.\n",
+            self.session_id,
+            state.status,
+            state.exit_code,
+            state.termination,
+            self.actions.len(),
+        );
+        fs::write(dir.join("notes.md"), notes).context("write notes.md")?;
+
+        // Written last: a complete run record means every other required file succeeded.
+        write_json(&dir.join("run.json"), &self.run_metadata(state, true, None))?;
+        Ok(())
+    }
+
+    fn run_metadata(
+        &self,
+        state: &ArtifactState,
+        artifact_complete: bool,
+        artifact_error: Option<String>,
+    ) -> Value {
+        json!({
+            "run_id": self.session_id,
+            "session_id": self.session_id,
+            "mode": "session",
+            "started_at": self.started_at,
+            "captured_at": util::utc_iso(),
+            "finished_at": state.finished_at,
+            "status": state.status,
+            "exit_code": state.exit_code,
+            "termination": state.termination,
+            "artifact_complete": artifact_complete,
+            "artifact_error": artifact_error,
+        })
+    }
+
     fn cmd_stop(&mut self) -> Value {
-        // Save artifacts if configured
-        if let Some(dir) = &self.artifacts_dir {
-            let _ = self.write_artifacts(dir);
+        let poll_error = match self.observe_natural_terminal() {
+            Ok(_) => None,
+            Err(error) => Some(format!("{error:#}")),
+        };
+        let shutdown = self.driver.shutdown();
+        if self.terminal.is_none() {
+            self.terminal = Some(TerminalState {
+                exit_code: shutdown.as_ref().ok().copied().flatten(),
+                termination: "requested",
+                finished_at: util::utc_iso(),
+            });
         }
-        // Shutdown kills the child if alive
-        let exit_code = self.driver.shutdown().ok().flatten();
-        // Clean up socket
-        let _ = fs::remove_file(&self.socket_path);
-        let mut resp = json!({"ok": true, "stopped": true});
-        if let Some(code) = exit_code {
-            resp.as_object_mut()
-                .expect("json object")
-                .insert("exit_code".into(), code.into());
+        let terminal = self
+            .terminal
+            .clone()
+            .expect("terminal state set after shutdown");
+        let state = ArtifactState {
+            status: "stopped",
+            exit_code: terminal.exit_code,
+            termination: Some(terminal.termination),
+            finished_at: Some(terminal.finished_at),
+        };
+
+        let artifact = self.artifacts_dir.clone().map(|root| {
+            let path = self.artifact_path(&root);
+            match self.write_artifacts(&root, &state) {
+                Ok(path) => json!({"path": path.display().to_string(), "complete": true}),
+                Err(error) => json!({
+                    "path": path.display().to_string(),
+                    "complete": false,
+                    "error": format!("{error:#}"),
+                }),
+            }
+        });
+        let socket_cleanup = match fs::remove_file(&self.socket_path) {
+            Ok(()) => None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => Some(format!("remove socket {:?}: {error}", self.socket_path)),
+        };
+
+        let mut errors = Vec::new();
+        if let Some(error) = poll_error {
+            errors.push(json!({"kind": "poll", "error": error}));
         }
-        resp
+        if let Err(error) = &shutdown {
+            errors.push(json!({"kind": "shutdown", "error": format!("{error:#}")}));
+        }
+        if let Some(value) = &artifact
+            && value.get("complete").and_then(Value::as_bool) == Some(false)
+        {
+            errors.push(json!({
+                "kind": "artifact",
+                "error": value.get("error").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        if let Some(error) = socket_cleanup {
+            errors.push(json!({"kind": "socket_cleanup", "error": error}));
+        }
+
+        json!({
+            "ok": errors.is_empty(),
+            "stopped": true,
+            "exit_code": state.exit_code,
+            "artifact": artifact,
+            "errors": errors,
+        })
     }
 
     fn serve(&mut self, listener: UnixListener) {
@@ -375,6 +641,31 @@ fn write_response(mut stream: &UnixStream, value: &Value) -> Result<()> {
     stream.write_all(buf.as_bytes())?;
     stream.flush()?;
     Ok(())
+}
+
+fn action_request(req: &Request) -> Value {
+    match req.cmd.as_str() {
+        "screen" => json!({"cmd": "screen", "json": req.json}),
+        "key" => json!({"cmd": "key", "key": req.key}),
+        "type" => json!({"cmd": "type", "text": req.text}),
+        "paste" => json!({"cmd": "paste", "text": req.text}),
+        "resize" => json!({"cmd": "resize", "cols": req.cols, "rows": req.rows}),
+        "wait" => json!({
+            "cmd": "wait",
+            "condition": req.condition,
+            "text": req.text,
+            "regex": req.regex,
+            "timeout_ms": req.timeout_ms,
+            "idle_ms": req.idle_ms,
+        }),
+        _ => json!({"cmd": req.cmd}),
+    }
+}
+
+fn write_json(path: &Path, value: &Value) -> Result<()> {
+    let mut contents = serde_json::to_string_pretty(value)?;
+    contents.push('\n');
+    fs::write(path, contents).with_context(|| format!("write {path:?}"))
 }
 
 // --- CLI entry points ---
@@ -515,7 +806,12 @@ fn cmd_start(args: &[String]) -> Result<bool> {
         rows,
     };
 
+    let session_id = format!("{}-{}", util::utc_stamp(), std::process::id());
+    let started_at = util::utc_iso();
+    let run_start = Instant::now();
+    let spawn_started = Instant::now();
     let driver = PtyDriver::spawn(&spec)?;
+    let spawn_duration = spawn_started.elapsed();
     let listener =
         UnixListener::bind(&socket_path).with_context(|| format!("bind {socket_path:?}"))?;
 
@@ -524,10 +820,30 @@ fn cmd_start(args: &[String]) -> Result<bool> {
     // Flush to ensure the line is available before we block on accept.
     std::io::stdout().flush().context("flush stdout")?;
 
+    let actions = vec![ActionRecord {
+        sequence: 0,
+        t_ms: 0,
+        duration_ms: spawn_duration.as_millis() as u64,
+        kind: "start".into(),
+        status: "pass".into(),
+        request: json!({
+            "cmd": "start",
+            "argv": spec.argv,
+            "cols": spec.cols,
+            "rows": spec.rows,
+        }),
+        error: None,
+    }];
     let mut server = SessionServer {
         driver,
+        spec,
         artifacts_dir,
         socket_path: socket_path.clone(),
+        session_id,
+        started_at,
+        run_start,
+        actions,
+        terminal: None,
     };
     server.serve(listener);
 

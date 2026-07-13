@@ -85,6 +85,10 @@ The first stdout line from `session start` is the Unix socket path. If only one 
 
 When the child process exits, the session stays alive — the screen, exit code, and raw log remain readable until explicit `stop`.
 
+`session artifact` and an artifact-enabled `session stop` update one stable bundle per session and artifact root. A live capture records `status: "running"`; a later capture or stop updates the same `run.json` with the terminal status, exit code, and termination reason. Session bundles contain `command.json`, `actions.jsonl`, `timing.json`, `run.json`, final screen text/JSON, `pty.raw`, `notes.md`, and a non-executable `reproduction.json` marked `safe_to_auto_execute: false`.
+
+Artifact bundles can contain sensitive command arguments, environment values, typed or pasted input, rendered screen text, and raw PTY bytes. Review them before sharing or retaining them outside the test workspace.
+
 ## Scenario format
 
 ```json
@@ -116,7 +120,7 @@ When the child process exits, the session stays alive — the screen, exit code,
 
 **Key names:** `Enter`, `Escape`, `Tab`, `Backspace`, `Up`, `Down`, `Left`, `Right`, `CtrlC`, `CtrlO`, or any single character.
 
-## Artifacts
+## Batch artifacts
 
 Every batch run writes a bundle:
 

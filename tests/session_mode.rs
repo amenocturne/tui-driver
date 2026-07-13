@@ -292,6 +292,47 @@ fn artifact_directories(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+fn read_json(path: impl AsRef<Path>) -> Value {
+    let path = path.as_ref();
+    serde_json::from_slice(
+        &fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display())),
+    )
+    .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
+}
+
+fn action_records(bundle: &Path) -> Vec<Value> {
+    fs::read_to_string(bundle.join("actions.jsonl"))
+        .expect("actions should be readable")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("action should be valid JSON"))
+        .collect()
+}
+
+fn assert_session_bundle(bundle: &Path) {
+    for file in [
+        "command.json",
+        "actions.jsonl",
+        "timing.json",
+        "run.json",
+        "screen-final.txt",
+        "screen-final.json",
+        "pty.raw",
+        "notes.md",
+        "reproduction.json",
+    ] {
+        assert!(bundle.join(file).is_file(), "missing {file} in {bundle:?}");
+    }
+    assert_eq!(read_json(bundle.join("run.json"))["mode"], "session");
+    assert_eq!(
+        read_json(bundle.join("reproduction.json"))["safe_to_auto_execute"],
+        false
+    );
+    assert!(
+        !bundle.join("replay.sh").exists(),
+        "session reproduction must not be executable"
+    );
+}
+
 fn socketless_command<I, S>(temp: &TestDir, subcommand: &str, args: I) -> Output
 where
     I: IntoIterator<Item = S>,
@@ -385,6 +426,248 @@ fn drives_input_paste_resize_waits_and_artifacts_through_the_real_cli() {
     resize.success("key", ["q"]);
     resize.success("wait", wait_args(&["--exit"]));
     resize.stop();
+}
+
+#[test]
+fn writes_one_complete_bundle_with_exact_command_and_ordered_actions() {
+    let temp = TestDir::new("forensics-contract");
+    let artifacts = temp.join("artifacts");
+    let command = vec![binary_path(Fixture::PromptInput).into_os_string()];
+    let mut session = Session::start_command(
+        command.clone(),
+        socket_path(&temp, "forensics-contract"),
+        Some(&artifacts),
+        Some((92, 31)),
+    );
+
+    session.success("wait", wait_args(&["--text", "prompt> "]));
+    session.success("screen", ["--json"]);
+    session.success("type", ["sensitive typed value"]);
+    session.success("key", ["Enter"]);
+    let exited = json_stdout(&session.success("wait", wait_args(&["--exit"])));
+    let observed_finished_at = exited["finished_at"].clone();
+    assert!(observed_finished_at.is_string());
+    thread::sleep(Duration::from_millis(30));
+    let invalid = session.command("key", ["DefinitelyNotAKey"]);
+    assert_eq!(invalid.status.code(), Some(1));
+
+    let first = json_stdout(&session.success("artifact", std::iter::empty::<&str>()));
+    let bundle = PathBuf::from(first["path"].as_str().expect("artifact path"));
+    assert_session_bundle(&bundle);
+    assert_eq!(artifact_directories(&artifacts), vec![bundle.clone()]);
+
+    let command_json = read_json(bundle.join("command.json"));
+    assert_eq!(
+        command_json["argv"][0],
+        command[0].to_string_lossy().as_ref()
+    );
+    assert_eq!(command_json["cols"], 92);
+    assert_eq!(command_json["rows"], 31);
+    assert_eq!(command_json["env"], serde_json::json!([]));
+
+    let actions = action_records(&bundle);
+    let kinds: Vec<&str> = actions
+        .iter()
+        .map(|action| action["kind"].as_str().expect("action kind"))
+        .collect();
+    assert_eq!(
+        kinds,
+        ["start", "wait", "screen", "type", "key", "wait", "key"]
+    );
+    for (sequence, action) in actions.iter().enumerate() {
+        assert_eq!(action["sequence"], sequence);
+        assert!(action["t_ms"].is_u64());
+        assert!(action["duration_ms"].is_u64());
+        assert!(action["request"].is_object());
+    }
+    assert_eq!(actions.last().unwrap()["status"], "fail");
+    assert!(actions.last().unwrap()["error"].is_string());
+    assert!(
+        actions
+            .iter()
+            .all(|action| action["kind"] != "artifact" && action["kind"] != "stop")
+    );
+
+    let run = read_json(bundle.join("run.json"));
+    assert_eq!(run["status"], "exited");
+    assert_eq!(run["exit_code"], 0);
+    assert_eq!(run["termination"], "natural");
+    assert_eq!(run["artifact_complete"], true);
+    let finished_at = run["finished_at"].clone();
+    assert_eq!(finished_at, observed_finished_at);
+
+    let second = json_stdout(&session.success("artifact", std::iter::empty::<&str>()));
+    assert_eq!(second["path"], first["path"]);
+    assert_eq!(
+        read_json(bundle.join("run.json"))["finished_at"],
+        finished_at
+    );
+    let stopped = json_stdout(&session.stop());
+    assert_eq!(stopped["artifact"]["path"], first["path"]);
+    assert_eq!(artifact_directories(&artifacts), vec![bundle.clone()]);
+    let final_run = read_json(bundle.join("run.json"));
+    assert_eq!(final_run["status"], "stopped");
+    assert_eq!(final_run["termination"], "natural");
+    assert_eq!(final_run["artifact_complete"], true);
+    assert_eq!(final_run["finished_at"], finished_at);
+}
+
+#[test]
+fn live_artifact_becomes_terminal_in_the_same_bundle_after_stop() {
+    let temp = TestDir::new("forensics-live");
+    let artifacts = temp.join("artifacts");
+    let mut session = Session::start(
+        Fixture::CleanShutdown,
+        socket_path(&temp, "forensics-live"),
+        Some(&artifacts),
+        None,
+    );
+    session.success("wait", wait_args(&["--text", "shutdown:ready"]));
+
+    let artifact = json_stdout(&session.success("artifact", std::iter::empty::<&str>()));
+    let bundle = PathBuf::from(artifact["path"].as_str().expect("artifact path"));
+    let live = read_json(bundle.join("run.json"));
+    assert_eq!(live["status"], "running");
+    assert!(live["exit_code"].is_null());
+    assert!(live["termination"].is_null());
+    assert!(live["finished_at"].is_null());
+
+    let stopped = json_stdout(&session.stop());
+    assert_eq!(stopped["artifact"]["path"], artifact["path"]);
+    let terminal = read_json(bundle.join("run.json"));
+    assert_eq!(terminal["status"], "stopped");
+    assert_eq!(terminal["termination"], "requested");
+    assert!(terminal["exit_code"].is_u64());
+    assert!(terminal["finished_at"].is_string());
+    assert_eq!(terminal["artifact_complete"], true);
+}
+
+#[test]
+fn explicit_artifact_failure_returns_one_and_leaves_the_session_usable() {
+    let temp = TestDir::new("forensics-explicit-failure");
+    let blocked = temp.join("regular-file");
+    fs::write(&blocked, "not a directory").expect("write blocker");
+    let out = blocked.join("artifacts");
+    let mut session = Session::start(
+        Fixture::CleanShutdown,
+        socket_path(&temp, "forensics-explicit-failure"),
+        None,
+        None,
+    );
+    session.success("wait", wait_args(&["--text", "shutdown:ready"]));
+
+    let failed = session.command("artifact", ["--out", out.to_str().unwrap()]);
+    assert_eq!(failed.status.code(), Some(1));
+    let response = json_stdout(&failed);
+    assert_eq!(response["ok"], false);
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot create artifact dir")
+    );
+    assert!(
+        stdout(&session.success("screen", std::iter::empty::<&str>())).contains("shutdown:ready")
+    );
+    session.stop();
+}
+
+#[test]
+fn mid_refresh_failure_invalidates_the_prior_complete_bundle() {
+    let temp = TestDir::new("forensics-refresh-failure");
+    let artifacts = temp.join("artifacts");
+    let mut session = Session::start(
+        Fixture::CleanShutdown,
+        socket_path(&temp, "forensics-refresh-failure"),
+        Some(&artifacts),
+        None,
+    );
+    session.success("wait", wait_args(&["--text", "shutdown:ready"]));
+
+    let artifact = json_stdout(&session.success("artifact", std::iter::empty::<&str>()));
+    let bundle = PathBuf::from(artifact["path"].as_str().expect("artifact path"));
+    assert_eq!(
+        read_json(bundle.join("run.json"))["artifact_complete"],
+        true
+    );
+
+    let actions = bundle.join("actions.jsonl");
+    fs::remove_file(&actions).expect("remove actions file");
+    fs::create_dir(&actions).expect("replace actions file with blocker directory");
+
+    let failed = session.command("artifact", std::iter::empty::<&str>());
+    assert_eq!(failed.status.code(), Some(1));
+    let response = json_stdout(&failed);
+    assert_eq!(response["ok"], false);
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("actions.jsonl")
+    );
+    let incomplete = read_json(bundle.join("run.json"));
+    assert_eq!(incomplete["artifact_complete"], false);
+    assert!(
+        incomplete["artifact_error"]
+            .as_str()
+            .unwrap()
+            .contains("actions.jsonl")
+    );
+    assert!(
+        stdout(&session.success("screen", std::iter::empty::<&str>())).contains("shutdown:ready")
+    );
+
+    fs::remove_dir(&actions).expect("remove blocker directory");
+    session.stop();
+}
+
+#[test]
+fn automatic_artifact_failure_still_reaps_child_and_removes_socket() {
+    let temp = TestDir::new("forensics-stop-failure");
+    let blocked = temp.join("regular-file");
+    fs::write(&blocked, "not a directory").expect("write blocker");
+    let artifacts = blocked.join("artifacts");
+    let pid_file = temp.join("child.pid");
+    let wrapper = vec![
+        OsString::from("/bin/sh"),
+        OsString::from("-c"),
+        OsString::from("echo \"$$\" > \"$1\"; exec \"$2\""),
+        OsString::from("tui-driver-pid-wrapper"),
+        pid_file.as_os_str().to_owned(),
+        binary_path(Fixture::CleanShutdown).into_os_string(),
+    ];
+    let mut session = Session::start_command(
+        wrapper,
+        socket_path(&temp, "forensics-stop-failure"),
+        Some(&artifacts),
+        None,
+    );
+    session.success(
+        "wait",
+        wait_args_with_timeout(
+            &["--text", "shutdown:ready"],
+            WRAPPED_FIXTURE_READY_TIMEOUT_MS,
+        ),
+    );
+    let child_pid: u32 = fs::read_to_string(&pid_file)
+        .expect("wrapper should record PID")
+        .trim()
+        .parse()
+        .expect("PID should be numeric");
+
+    let stopped = session.command("stop", std::iter::empty::<&str>());
+    assert_eq!(stopped.status.code(), Some(1));
+    let response = json_stdout(&stopped);
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["stopped"], true);
+    assert_eq!(response["artifact"]["complete"], false);
+    assert_eq!(response["errors"][0]["kind"], "artifact");
+    session.reap_server();
+    assert!(!session.socket.exists());
+    assert!(
+        !process_exists(child_pid),
+        "stop should reap child {child_pid}"
+    );
 }
 
 #[test]
