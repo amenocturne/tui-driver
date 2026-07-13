@@ -9,6 +9,13 @@ homepage = "https://github.com/amenocturne/tui-driver"
 keywords = ["tui", "testing", "pty", "terminal", "automation"]
 categories = ["development-tools::testing", "command-line-utilities"]
 readme = "README.md"
+include = [
+    "src/**",
+    "Cargo.toml",
+    "Cargo.lock",
+    "README.md",
+    "LICENSE",
+]
 
 [workspace]
 members = ["tests/fixtures"]
